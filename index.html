@@ -120,20 +120,39 @@ function pick(pool){
 $("draw").onclick=async()=>{
   $("draw").disabled=true;
   try{
+    const refs=(await getDocs(peopleRef)).docs.map(d=>d.ref);
+
     const names=await runTransaction(db,async tx=>{
-      const snap=await tx.get(peopleRef);
-      const pool=snap.docs.map(d=>({id:d.id,...d.data()}));
+      const snaps=[];
+      for(const ref of refs){
+        snaps.push(await tx.get(ref));
+      }
+
+      const pool=snaps.filter(s=>s.exists()).map(s=>({
+        id:s.id,
+        ref:s.ref,
+        ...s.data()
+      }));
+
       if(pool.length<3)throw Error("Nejsou alespoň tři účastníci.");
+
       const chosen=[];
       for(let i=0;i<3;i++){
         const index=pick(pool);
         chosen.push(pool.splice(index,1)[0]);
       }
-      chosen.forEach(p=>tx.update(doc(db,"people",p.id),{weight:p.weight*0.5}));
+
+      chosen.forEach(p=>{
+        tx.update(p.ref,{weight:p.weight*0.5});
+      });
+
       return chosen.map(p=>p.name);
     });
+
     $("result").textContent=names.join(" • ");
-  }catch(e){alert("Losování se nepodařilo: "+e.message);}
+  }catch(e){
+    alert("Losování se nepodařilo: "+e.message);
+  }
   $("draw").disabled=false;
 };
 
