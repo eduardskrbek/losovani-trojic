@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Losování trojic</title>
+<style>
+body{font-family:Arial,sans-serif;background:#f3f5f9;color:#172033;margin:0;padding:20px}
+main{max-width:650px;margin:auto}
+section{background:white;padding:20px;border-radius:14px;margin:16px 0}
+button{background:#2457d6;color:white;border:0;border-radius:9px;padding:13px 18px;font-size:16px;margin:5px 0}
+input,textarea{width:100%;padding:11px;box-sizing:border-box;margin:6px 0 12px;border:1px solid #bbb;border-radius:8px;font-size:16px}
+.result{font-size:22px;font-weight:bold;margin-top:18px}
+small{color:#667085}
+</style>
+</head>
+<body>
+<main>
+<h1>Losování trojic</h1>
+<p id="status">Připojuji se…</p>
+
+<section>
+<button id="draw" disabled>Vylosovat trojici</button>
+<div class="result" id="result">Zatím nebylo losováno.</div>
+</section>
+
+<section>
+<h2>Účastníci</h2>
+<ol id="people"></ol>
+<small>Váha každého vylosovaného člověka se sníží na polovinu.</small>
+</section>
+
+<section id="login">
+<h2>Přihlášení administrátora</h2>
+<input id="email" type="email" placeholder="E-mail">
+<input id="password" type="password" placeholder="Heslo">
+<button id="loginBtn">Přihlásit se</button>
+<button id="logoutBtn" hidden>Odhlásit se</button>
+</section>
+
+<section id="admin" hidden>
+<h2>Administrace</h2>
+<button id="reset">Obnovit všechny váhy</button>
+<h3>Upravit seznam jmen</h3>
+<textarea id="names" rows="12"></textarea>
+<button id="save">Uložit seznam</button>
+</section>
+</main>
+
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {getFirestore,collection,doc,onSnapshot,runTransaction,getDocs,writeBatch}
+from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import {getAuth,signInAnonymously,signInWithEmailAndPassword,signOut,onAuthStateChanged}
+from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyDX3fMWfcqP6oqQ0PBNxL9n3Be7it0ZIuk",
+  authDomain: "losovani-zaku.firebaseapp.com",
+  projectId: "losovani-zaku",
+  appId: "1:243710382898:web:5af1517272ee390930bd2b"
+};
+
+const ADMIN_EMAIL = "eda.skrbek@gmail.com";
+const initialNames = [
+"Ráchel","Marek","Hana","Nela","Anna","Josef","Anežka H.","Simona","David",
+"Šimon","Lucie","Jonáš","Dorian","Alžběta","Agnes","Kryštof","Pavel","Antonín",
+"Julie","Jiří","Ondřej","Maximilian","Eduard","Daniel","Markéta","Magdalena",
+"Lada","Anežka U.","Eliška","Matěj","Sára","Aram","Ivana"
+];
+
+const app=initializeApp(firebaseConfig);
+const db=getFirestore(app);
+const auth=getAuth(app);
+const peopleRef=collection(db,"people");
+const $=id=>document.getElementById(id);
+let people=[];
+let admin=false;
+
+function render(){
+  $("people").innerHTML="";
+  [...people].sort((a,b)=>a.name.localeCompare(b.name,"cs")).forEach(p=>{
+    const li=document.createElement("li");
+    li.textContent=p.name+" — "+Math.round(p.weight*100)+" %";
+    $("people").appendChild(li);
+  });
+  $("draw").disabled=people.length<3;
+}
+
+onSnapshot(peopleRef,snap=>{
+  people=snap.docs.map(d=>({id:d.id,...d.data()}));
+  $("status").textContent="Připojeno • "+people.length+" účastníků";
+  render();
+},e=>$("status").textContent="Chyba: "+e.message);
+
+onAuthStateChanged(auth,user=>{
+  if(!user){
+    signInAnonymously(auth).catch(e=>$("status").textContent=e.message);
+    return;
+  }
+  admin=user.email===ADMIN_EMAIL;
+  $("admin").hidden=!admin;
+  $("loginBtn").hidden=!!user.email;
+  $("logoutBtn").hidden=!user.email;
+  $("email").disabled=!!user.email;
+  $("password").disabled=!!user.email;
+  if(admin && !$("names").value) $("names").value=initialNames.join("\n");
+});
+
+function pick(pool){
+  const total=pool.reduce((s,p)=>s+p.weight,0);
+  let r=Math.random()*total;
+  for(let i=0;i<pool.length;i++){
+    r-=pool[i].weight;
+    if(r<=0)return i;
+  }
+  return pool.length-1;
+}
+
+$("draw").onclick=async()=>{
+  $("draw").disabled=true;
+  try{
+    const names=await runTransaction(db,async tx=>{
+      const snap=await tx.get(peopleRef);
+      const pool=snap.docs.map(d=>({id:d.id,...d.data()}));
+      if(pool.length<3)throw Error("Nejsou alespoň tři účastníci.");
+      const chosen=[];
+      for(let i=0;i<3;i++){
+        const index=pick(pool);
+        chosen.push(pool.splice(index,1)[0]);
+      }
+      chosen.forEach(p=>tx.update(doc(db,"people",p.id),{weight:p.weight*0.5}));
+      return chosen.map(p=>p.name);
+    });
+    $("result").textContent=names.join(" • ");
+  }catch(e){alert("Losování se nepodařilo: "+e.message);}
+  $("draw").disabled=false;
+};
+
+$("loginBtn").onclick=async()=>{
+  try{
+    await signInWithEmailAndPassword(auth,$("email").value.trim(),$("password").value);
+    $("password").value="";
+  }catch(e){alert("Přihlášení se nepodařilo: "+e.message);}
+};
+
+$("logoutBtn").onclick=()=>signOut(auth);
+
+$("reset").onclick=async()=>{
+  if(!confirm("Obnovit všechny váhy na 100 %?"))return;
+  try{
+    const snap=await getDocs(peopleRef);
+    const batch=writeBatch(db);
+    snap.docs.forEach(d=>batch.update(d.ref,{weight:1}));
+    await batch.commit();
+    $("result").textContent="Váhy byly obnoveny.";
+  }catch(e){alert(e.message);}
+};
+
+$("save").onclick=async()=>{
+  const names=$("names").value.split("\n").map(x=>x.trim()).filter(Boolean);
+  if(!names.length||new Set(names).size!==names.length){
+    alert("Seznam nesmí být prázdný ani obsahovat opakovaná jména.");return;
+  }
+  if(!confirm("Uložit seznam "+names.length+" účastníků?"))return;
+  try{
+    const snap=await getDocs(peopleRef);
+    const old=new Map(snap.docs.map(d=>[d.id,d.data()]));
+    const wanted=new Set(names);
+    const batch=writeBatch(db);
+    names.forEach(name=>{
+      const id=encodeURIComponent(name);
+      batch.set(doc(db,"people",id),{
+        name,weight:old.has(id)?old.get(id).weight:1
+      });
+    });
+    snap.docs.forEach(d=>{
+      if(!wanted.has(d.data().name))batch.delete(d.ref);
+    });
+    await batch.commit();
+    $("result").textContent="Seznam uložen.";
+  }catch(e){alert("Uložení se nepodařilo: "+e.message);}
+};
+</script>
+</body>
+</html>
