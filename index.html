@@ -16,18 +16,18 @@ small{color:#667085}
 </head>
 <body>
 <main>
-<h1>Losování trojic</h1>
+<h1>Losování účastníků</h1>
 <p id="status">Připojuji se…</p>
 
 <section>
-<button id="draw" disabled>Vylosovat trojici</button>
+<button id="draw" disabled>Vylosovat účastníky</button>
 <div class="result" id="result">Zatím nebylo losováno.</div>
 </section>
 
 <section>
 <h2>Účastníci</h2>
 <ol id="people"></ol>
-<small>Váha každého vylosovaného člověka se sníží na polovinu.</small>
+<small>Váha vylosovaného účastníka se sníží podle nastavení.</small>
 </section>
 
 <section id="login">
@@ -41,6 +41,21 @@ small{color:#667085}
 <section id="admin" hidden>
 <h2>Administrace</h2>
 <button id="reset">Obnovit všechny váhy</button>
+<h3>Nastavení losování</h3>
+
+<p>Počet losovaných účastníků</p>
+<input id="drawCountInput" type="number" min="1" value="3">
+
+<p>Snížení váhy při vylosování (%)</p>
+<input id="reductionInput" type="number" min="0" max="99" value="50">
+
+<h3>Aktivní účastníci</h3>
+<button id="selectAll">Vybrat všechny</button>
+<button id="deselectAll">Odznačit všechny</button>
+
+<div id="activePeople"></div>
+
+<button id="saveSettings">Uložit nastavení</button>
 <h3>Upravit seznam jmen</h3>
 <textarea id="names" rows="12"></textarea>
 <button id="save">Uložit seznam</button>
@@ -49,7 +64,7 @@ small{color:#667085}
 
 <script type="module">
 import {initializeApp} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import {getFirestore,collection,doc,onSnapshot,runTransaction,getDocs,writeBatch}
+import {getFirestore,collection,doc,onSnapshot,runTransaction,getDocs,writeBatch,getDoc,setDoc,updateDoc}
 from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import {getAuth,signInAnonymously,signInWithEmailAndPassword,signOut,onAuthStateChanged}
 from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
@@ -73,9 +88,14 @@ const app=initializeApp(firebaseConfig);
 const db=getFirestore(app);
 const auth=getAuth(app);
 const peopleRef=collection(db,"people");
+const settingsRef=doc(db,"settings","main");
+let settings=null;
 const $=id=>document.getElementById(id);
 let people=[];
 let admin=false;
+let selectedIds=[];
+let drawCount=3;
+let reductionPercent=50;
 
 function render(){
   $("people").innerHTML="";
@@ -84,7 +104,37 @@ function render(){
     li.textContent=p.name+" — "+Math.round(p.weight*100)+" %";
     $("people").appendChild(li);
   });
-  $("draw").disabled=people.length<3;
+
+  $("activePeople").innerHTML="";
+
+  [...people].sort((a,b)=>a.name.localeCompare(b.name,"cs")).forEach(p=>{
+    const label=document.createElement("label");
+    label.style.display="block";
+    label.style.margin="8px 0";
+
+    const checkbox=document.createElement("input");
+    checkbox.type="checkbox";
+    checkbox.style.width="auto";
+    checkbox.checked=selectedIds.includes(p.id);
+
+    checkbox.onchange=()=>{
+      if(checkbox.checked){
+        if(!selectedIds.includes(p.id))selectedIds.push(p.id);
+      }else{
+        selectedIds=selectedIds.filter(id=>id!==p.id);
+      }
+      render();
+    };
+
+    label.appendChild(checkbox);
+    label.appendChild(document.createTextNode(" "+p.name));
+    $("activePeople").appendChild(label);
+  });
+
+  $("draw").disabled=!settings||
+    people.filter(p=>selectedIds.includes(p.id)).length<drawCount;
+
+  $("draw").textContent="Vylosovat "+drawCount+" účastníky";
 }
 
 onSnapshot(peopleRef,snap=>{
@@ -93,12 +143,42 @@ onSnapshot(peopleRef,snap=>{
   render();
 },e=>$("status").textContent="Chyba: "+e.message);
 
+onSnapshot(settingsRef,snap=>{
+  if(snap.exists()){
+    settings=snap.data();
+    selectedIds=settings.activeIds||[];
+    drawCount=settings.drawCount||3;
+    reductionPercent=settings.reductionPercent??50;
+
+    $("drawCountInput").value=drawCount;
+    $("reductionInput").value=reductionPercent;
+
+    render();
+  }else{
+    settings=null;
+    if(admin && people.length>0){
+      setDoc(settingsRef,{
+        activeIds:people.map(p=>p.id),
+        drawCount:3,
+        reductionPercent:50
+      }).catch(e=>alert(e.message));
+    }
+  }
+});
+
 onAuthStateChanged(auth,user=>{
   if(!user){
     signInAnonymously(auth).catch(e=>$("status").textContent=e.message);
     return;
   }
   admin=user.email===ADMIN_EMAIL;
+  if(admin && people.length>0 && !settings){
+  setDoc(settingsRef,{
+    activeIds:people.map(p=>p.id),
+    drawCount:3,
+    reductionPercent:50
+  }).catch(e=>alert(e.message));
+}
   $("admin").hidden=!admin;
   $("loginBtn").hidden=!!user.email;
   $("logoutBtn").hidden=!user.email;
@@ -123,27 +203,45 @@ $("draw").onclick=async()=>{
     const refs=(await getDocs(peopleRef)).docs.map(d=>d.ref);
 
     const names=await runTransaction(db,async tx=>{
+      const settingsSnap=await tx.get(settingsRef);
+      if(!settingsSnap.exists())throw Error("Nastavení ještě není připravené.");
+
+      const config=settingsSnap.data();
+      const activeIds=config.activeIds||[];
+      const count=Number(config.drawCount);
+      const reduction=Number(config.reductionPercent);
+
+      if(!Number.isInteger(count)||count<1)throw Error("Neplatný počet losovaných.");
+      if(reduction<0||reduction>99)throw Error("Neplatné procento snížení.");
+
       const snaps=[];
       for(const ref of refs){
         snaps.push(await tx.get(ref));
       }
 
-      const pool=snaps.filter(s=>s.exists()).map(s=>({
-        id:s.id,
-        ref:s.ref,
-        ...s.data()
-      }));
+      const pool=snaps
+        .filter(s=>s.exists()&&activeIds.includes(s.id))
+        .map(s=>({
+          id:s.id,
+          ref:s.ref,
+          ...s.data()
+        }));
 
-      if(pool.length<3)throw Error("Nejsou alespoň tři účastníci.");
+      if(pool.length<count){
+        throw Error("Ve vybrané skupině není dost účastníků.");
+      }
 
       const chosen=[];
-      for(let i=0;i<3;i++){
+      for(let i=0;i<count;i++){
+        if(pool.length===0)throw Error("Nedostatek účastníků.");
         const index=pick(pool);
         chosen.push(pool.splice(index,1)[0]);
       }
 
       chosen.forEach(p=>{
-        tx.update(p.ref,{weight:p.weight*0.5});
+        tx.update(p.ref,{
+          weight:p.weight*(1-reduction/100)
+        });
       });
 
       return chosen.map(p=>p.name);
@@ -155,7 +253,41 @@ $("draw").onclick=async()=>{
   }
   $("draw").disabled=false;
 };
+$("selectAll").onclick=()=>{
+  selectedIds=people.map(p=>p.id);
+  render();
+};
 
+$("deselectAll").onclick=()=>{
+  selectedIds=[];
+  render();
+};
+
+$("saveSettings").onclick=async()=>{
+  const count=Number($("drawCountInput").value);
+  const reduction=Number($("reductionInput").value);
+
+  if(!Number.isInteger(count)||count<1||count>selectedIds.length){
+    alert("Počet losovaných musí být alespoň 1 a nesmí být vyšší než počet vybraných účastníků.");
+    return;
+  }
+
+  if(!Number.isInteger(reduction)||reduction<0||reduction>99){
+    alert("Snížení váhy musí být celé číslo od 0 do 99.");
+    return;
+  }
+
+  try{
+    await setDoc(settingsRef,{
+      activeIds:selectedIds,
+      drawCount:count,
+      reductionPercent:reduction
+    });
+    alert("Nastavení bylo uloženo.");
+  }catch(e){
+    alert("Uložení se nepodařilo: "+e.message);
+  }
+};
 $("loginBtn").onclick=async()=>{
   try{
     await signInWithEmailAndPassword(auth,$("email").value.trim(),$("password").value);
@@ -178,27 +310,56 @@ $("reset").onclick=async()=>{
 
 $("save").onclick=async()=>{
   const names=$("names").value.split("\n").map(x=>x.trim()).filter(Boolean);
+
   if(!names.length||new Set(names).size!==names.length){
     alert("Seznam nesmí být prázdný ani obsahovat opakovaná jména.");return;
   }
+
   if(!confirm("Uložit seznam "+names.length+" účastníků?"))return;
+
   try{
     const snap=await getDocs(peopleRef);
     const old=new Map(snap.docs.map(d=>[d.id,d.data()]));
     const wanted=new Set(names);
     const batch=writeBatch(db);
+
+    const newIds=names.map(name=>encodeURIComponent(name));
+    const previousActive=settings?.activeIds||snap.docs.map(d=>d.id);
+
     names.forEach(name=>{
       const id=encodeURIComponent(name);
       batch.set(doc(db,"people",id),{
-        name,weight:old.has(id)?old.get(id).weight:1
+        name,
+        weight:old.has(id)?old.get(id).weight:1
       });
     });
+
     snap.docs.forEach(d=>{
       if(!wanted.has(d.data().name))batch.delete(d.ref);
     });
+
+    const activeIds=newIds.filter(id=>
+      !old.has(id)||previousActive.includes(id)
+    );
+
+    const newCount=Math.max(1,Math.min(
+      Number(settings?.drawCount)||3,
+      activeIds.length
+    ));
+
+    batch.set(settingsRef,{
+      activeIds,
+      drawCount:newCount,
+      reductionPercent:settings?.reductionPercent??50
+    });
+
     await batch.commit();
+
+    selectedIds=activeIds;
     $("result").textContent="Seznam uložen.";
-  }catch(e){alert("Uložení se nepodařilo: "+e.message);}
+  }catch(e){
+    alert("Uložení se nepodařilo: "+e.message);
+  }
 };
 </script>
 </body>
